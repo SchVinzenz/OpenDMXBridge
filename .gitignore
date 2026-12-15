@@ -1,0 +1,10 @@
+/vendor/
+/.tools/
+/build*/
+/dist/
+*.log
+*.dll
+*.exe
+*.zip
+config.json
+CMakeUserPresets.json
