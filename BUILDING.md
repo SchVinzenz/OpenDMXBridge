@@ -22,6 +22,10 @@ cpack -G ZIP --config build-desktop/CPackConfig.cmake
 
 Add -DDEVKIT_INCLUDE="C:/path/to/include" at configure time to compile-check all loaded signatures against an official devkit.h. No SDK source or import library is necessary for normal builds. Install the private runtime separately. Do not distribute dist/Lokal or build/sdk.
 
+With BUILD_TESTING and BRIDGE_GUI enabled, BridgeDesktop --smoke --verify-tools runs the desktop acceptance test. It uses a separate settings namespace, the exclusive loopback receiver on port 36458 and mock output. The watchdog test expects a dedicated child to exit 6 when a synthetic write stalls. Run python tests/package.py followed by the ZIP path to audit and smoke-test the extracted Windows bundle.
+
+The GitHub workflow runs on pushes, pull requests and manual dispatch. A matching vX.Y.Z tag creates a draft release after the Windows package and all core jobs pass. Review source delivery, notices and hardware claims before publishing.
+
 The ZIP uses windeployqt for Release. For a local optional Windows installer, install NSIS and use cpack -G NSIS --config build-desktop/CPackConfig.cmake. NSIS was not exercised. Verify the installer and Qt source delivery before any publication. Do not publish internal CI artifacts without reviewing notices and matching the Qt version.
 
 For non-Windows systems use cmake -S . -B build -DCMAKE_BUILD_TYPE=Release, cmake --build build and ctest --test-dir build. Add -DBRIDGE_GUI=ON when Qt Widgets and Network are available. Apple and Linux packaging is not provided.

@@ -1,4 +1,5 @@
 #include "core.hpp"
+#include "validation.hpp"
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -192,11 +193,57 @@ void endurance() {
     }
     CHECK(m.snapshot().buffers[1].accepted == 3456000);
 }
+struct Stalled final : IDMXBackend {
+    std::string open(int) override { return "test"; }
+    void close() noexcept override {}
+    void send(const Pair &, int) override { std::this_thread::sleep_for(20s); }
+};
+void observe() {
+    UniverseManager m({});
+    auto t = Clock::now();
+    Frame d{};
+    auto packet = [&](int a, unsigned ip, int n, int delay) {
+        m.route({Packet::dmx, a, n, d}, ip, t + std::chrono::milliseconds(delay));
+    };
+    packet(123, 1, 1, 0);
+    packet(0, 1, 254, 1);
+    packet(0, 1, 1, 26);
+    packet(0, 1, 2, 56);
+    packet(0, 1, 2, 59);
+    packet(0, 2, 3, 65);
+    auto s = m.snapshot();
+    auto b = s.buffers[0];
+    CHECK(b.missing == 1 && b.dropped == 2 && b.conflicts == 1 && b.jitter == 5);
+    CHECK(report(s).find("\"address\":123") != std::string::npos);
+    for (int i = 1; i <= 70; i++)
+        packet(500 + i, 1, 1, i + 100);
+    CHECK(m.snapshot().evictions == 9);
+    for (auto invalid : {R"({"watchdogMs":999})", R"({"ip":"999.1.1.1"})", R"({"address":[0,32768]})",
+                         R"({"enabled":[1,true]})"}) {
+        bool failed = false;
+        try {
+            validateConfig(invalid);
+        } catch (...) {
+            failed = true;
+        }
+        CHECK(failed);
+    }
+}
 int main(int argc, char **argv) {
     try {
         CHECK(argc == 2);
         std::string key = argv[1];
-        if (key == "parser")
+        if (key == "stall") {
+            Config cfg;
+            cfg.port = 36459;
+            cfg.watchdogMs = 1000;
+            Application app(cfg, std::make_unique<Stalled>());
+            app.start();
+            std::this_thread::sleep_for(5s);
+            return 1;
+        } else if (key == "observe")
+            observe();
+        else if (key == "parser")
             parser();
         else if (key == "routing")
             routing();

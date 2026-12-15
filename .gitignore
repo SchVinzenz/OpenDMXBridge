@@ -8,3 +8,8 @@
 *.zip
 config.json
 CMakeUserPresets.json
+__pycache__/
+*.pyc
+/_CPack_Packages/
+/diagnostics.json
+/previous.json

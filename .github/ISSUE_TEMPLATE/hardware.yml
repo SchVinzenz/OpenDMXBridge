@@ -1,0 +1,26 @@
+name: Hardware compatibility
+description: Record measured evidence for a specific interface revision
+title: "[Hardware] "
+body:
+  - type: input
+    id: hardware
+    attributes:
+      label: Model, revision, OS, SDK and driver versions
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: Enumeration, port capabilities and test results
+      description: Separate SDK return values from physical measurements. Do not include serial numbers.
+    validations:
+      required: true
+  - type: checkboxes
+    id: measurements
+    attributes:
+      label: Independently observed on isolated equipment
+      options:
+        - label: Output 1
+        - label: Output 2
+        - label: Both outputs with different values
+        - label: Signal loss and USB reconnect

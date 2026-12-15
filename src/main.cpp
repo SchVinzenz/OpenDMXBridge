@@ -1,4 +1,5 @@
 #include "core.hpp"
+#include "watchdog.hpp"
 #include <csignal>
 #include <iostream>
 using namespace bridge;
@@ -22,7 +23,7 @@ int main(int argc, char **argv) {
                 std::cout << "OpenDMXBridge [--headless] [--mock | --usb] [--config FILE] [--log-level "
                              "debug|info]\n--list-devices | --diagnose (opens device, no writes) | "
                              "--save-config FILE\nDefault simulation. --usb enables live writes. Exit 2 "
-                             "config, 3 SDK, 4 absent, 5 bind.\n";
+                             "config, 3 SDK, 4 absent, 5 bind, 6 USB watchdog timeout.\n";
                 return 0;
             } else if (arg == "--config")
                 c = load(value());
@@ -55,8 +56,11 @@ int main(int argc, char **argv) {
             return 0;
         }
         try {
-            if (list || inspect)
+            if (list || inspect) {
+                UsbWatchdog watchdog;
+                UsbWatchdog::Call guard(watchdog, std::max(20000, c.watchdogMs));
                 return diagnose(inspect, c.device);
+            }
             std::unique_ptr<IDMXBackend> b;
             if (c.mock)
                 b = std::make_unique<MockBackend>();

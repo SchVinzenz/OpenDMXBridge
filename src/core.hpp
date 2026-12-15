@@ -13,6 +13,7 @@ using Time = Clock::time_point;
 using Bytes = std::span<const Byte>;
 struct Config {
     std::string ip = "127.0.0.1", name = "OpenDMXBridge", loss = "hold";
+    int watchdogMs = 5000;
     int port = 6454, fps = 40, timeout = 2000, fade = 1000, device = 0;
     std::array<int, 2> address{0, 1};
     std::array<bool, 2> enabled{true, true};
@@ -35,7 +36,8 @@ struct DMXFrameBuffer {
     int sequence = 0;
     unsigned source = 0;
     uint64_t accepted = 0, dropped = 0, updates = 0;
-    double latency = -1;
+    uint64_t missing = 0, conflicts = 0;
+    double latency = -1, interval = -1, jitter = -1;
     bool measured = false;
     void publish() {
         if (waiting) {
@@ -47,7 +49,15 @@ struct DMXFrameBuffer {
         }
     }
 };
+struct Source {
+    Time last{};
+    unsigned ip = 0;
+    int address = 0, sequence = 0, slots = 0;
+    uint64_t count = 0;
+};
 struct Snapshot {
+    std::array<Source, 64> sources{};
+    uint64_t evictions = 0;
     Config config;
     std::array<DMXFrameBuffer, 2> buffers{};
     Pair output{}, manual{};

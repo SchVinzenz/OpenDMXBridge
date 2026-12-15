@@ -11,6 +11,7 @@ Use config.example.json for CLI or create a full file with OpenDMXBridge.exe --s
 | name | OpenDMXBridge | Node name 1–63 UTF-8 bytes, prefer short ASCII |
 | address | [0,1] | Two independent 15-bit addresses 0–32767 |
 | enabled | [true,true] | Enable each output |
+| watchdogMs | 5000 | Backend deadline in ms, 1000–60000. See [watchdog behavior](OPERATIONS.md) |
 | fps | 40 | Worker cycles 1–60 per second |
 | timeout | 2000 | Loss detection in ms, 50–3600000 |
 | fade | 1000 | Linear fade in ms after timeout, 1–3600000 |
@@ -30,4 +31,4 @@ $c | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 config.json
 .\OpenDMXBridge.exe --mock --headless --config config.json --log-level debug
 ```
 
-CLI exit codes are 0 for normal exit, 2 for arguments or configuration, 3 for SDK errors, 4 for no device in a probe, and 5 for network failure. In live mode an absent device normally triggers retries. --diagnose and --list-devices always address the real SDK.
+CLI exit codes are 0 for normal exit, 2 for arguments or configuration, 3 for SDK errors, 4 for no device in a probe, and 5 for network failure and 6 for watchdog expiry. In live mode an absent device normally triggers retries. --diagnose and --list-devices always address the real SDK.

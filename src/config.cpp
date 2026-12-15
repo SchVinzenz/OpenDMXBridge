@@ -1,4 +1,6 @@
 #include "core.hpp"
+#include "validation.hpp"
+#include <charconv>
 #include <fstream>
 #include <iostream>
 #include <json.hpp>
@@ -14,9 +16,19 @@ int number(const J &v, int lo, int hi) {
     return v.get<int>();
 }
 J encode(const Config &c) {
-    return {{"ip", c.ip},           {"name", c.name},       {"port", c.port}, {"fps", c.fps},
-            {"device", c.device},   {"timeout", c.timeout}, {"fade", c.fade}, {"address", c.address},
-            {"enabled", c.enabled}, {"loss", c.loss},       {"mock", c.mock}, {"scene", c.scene}};
+    return {{"watchdogMs", c.watchdogMs},
+            {"ip", c.ip},
+            {"name", c.name},
+            {"port", c.port},
+            {"fps", c.fps},
+            {"device", c.device},
+            {"timeout", c.timeout},
+            {"fade", c.fade},
+            {"address", c.address},
+            {"enabled", c.enabled},
+            {"loss", c.loss},
+            {"mock", c.mock},
+            {"scene", c.scene}};
 }
 Config decode(const J &input) {
     Config c;
@@ -28,7 +40,18 @@ Config decode(const J &input) {
             throw std::runtime_error("Unknown field " + key);
         j[key] = v;
     }
-    c.ip = j["ip"];
+    c.ip = j["ip"].get<std::string>();
+    const char *cursor = c.ip.data();
+    const char *end = cursor + c.ip.size();
+    for (int i = 0; i < 4; i++) {
+        unsigned octet = 0;
+        auto [next, err] = std::from_chars(cursor, end, octet);
+        if (err != std::errc{} || octet > 255 || (next - cursor > 1 && *cursor == '0') ||
+            (i < 3 ? (next == end || *next != '.') : next != end))
+            throw std::runtime_error("Invalid IPv4 address");
+        cursor = i == 3 ? end : next + 1;
+    }
+    c.watchdogMs = number(j["watchdogMs"], 1000, 60000);
     c.name = j["name"];
     c.loss = j["loss"];
     c.mock = j["mock"].get<bool>();
@@ -77,11 +100,32 @@ void save(const Config &c, const std::filesystem::path &path) {
     std::filesystem::rename(temp, path);
 #endif
 }
+void validateConfig(const std::string &text) { decode(J::parse(text)); }
 std::string report(const Snapshot &s) {
     J j = {{"network", s.network},  {"backend", s.status},         {"online", s.online},
            {"mock", s.config.mock}, {"packets", s.packets},        {"invalid", s.errors},
            {"usbErrors", s.failed}, {"pollReplies", s.replies},    {"blackout", s.blackout},
            {"testing", s.testing},  {"physicalDMX", "unconfirmed"}};
+    j["sources"] = J::array();
+    auto now = Clock::now();
+    for (const auto &src : s.sources)
+        if (src.count) {
+            const auto *ip = reinterpret_cast<const unsigned char *>(&src.ip);
+            std::string addr = std::to_string(ip[0]) + "." + std::to_string(ip[1]) + "." +
+                               std::to_string(ip[2]) + "." + std::to_string(ip[3]);
+            j["sources"].push_back(
+                {{"ip", addr},
+                 {"address", src.address},
+                 {"sequence", src.sequence},
+                 {"slots", src.slots},
+                 {"count", src.count},
+                 {"age", std::chrono::duration_cast<std::chrono::milliseconds>(now - src.last).count()}});
+        }
+    j["evictions"] = s.evictions;
+    j["address"] = s.config.address;
+    j["enabled"] = s.config.enabled;
+    j["timeout"] = s.config.timeout;
+    j["watchdogMs"] = s.config.watchdogMs;
     j["workerAge"] =
         s.heartbeat == Time{}
             ? -1
@@ -90,6 +134,9 @@ std::string report(const Snapshot &s) {
         j["outputs"].push_back(
             {{"accepted", b.accepted},
              {"dropped", b.dropped},
+             {"missing", b.missing},
+             {"jitter", b.jitter},
+             {"conflicts", b.conflicts},
              {"updates", b.updates},
              {"latency", b.latency},
              {"age",

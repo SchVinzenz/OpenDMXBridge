@@ -1,0 +1,30 @@
+name: Bug report
+description: Report a reproducible bridge, simulator or desktop problem
+title: "[Bug] "
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version, OS and architecture
+      placeholder: 0.2.0, Windows 11 x64
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Output
+      options: [Mock, Simulator, Chromateq USB, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps, expected behavior and actual result
+      description: Include the sender and Port-Addresses. Reproduce in Mock whenever possible.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Redacted diagnostic excerpt
+      description: Remove addresses, show data, names and identifiers. Never attach SDK files or drivers.

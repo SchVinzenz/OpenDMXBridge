@@ -1,1 +1,1 @@
-{"ip":"127.0.0.1","port":6454,"name":"OpenDMXBridge","mock":true,"fps":40,"address":[0,1],"enabled":[true,true],"timeout":2000,"loss":"hold","fade":1000,"device":0}
+{"ip":"127.0.0.1","port":6454,"name":"OpenDMXBridge","mock":true,"fps":40,"watchdogMs":5000,"address":[0,1],"enabled":[true,true],"timeout":2000,"loss":"hold","fade":1000,"device":0}

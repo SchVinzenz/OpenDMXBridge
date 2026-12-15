@@ -1,5 +1,8 @@
+#include "monitor.hpp"
+#include "validation.hpp"
 #include <QHostAddress>
 #include <QNetworkInterface>
+#include <QUdpSocket>
 #include <QtWidgets>
 #include <array>
 using Obj = QJsonObject;
@@ -118,9 +121,9 @@ class Window final : public QMainWindow {
         qApp->setStyleSheet(QString(R"(
 QWidget{color:%1;font-size:14px;}
 QMainWindow,QStackedWidget,QToolTip{background:%2;}
-QListWidget,QFrame#card,QPlainTextEdit{background:%3;border:1px solid %5;border-radius:10px;}
+QListWidget,QFrame#card,QPlainTextEdit,QTreeWidget{background:%3;border:1px solid %5;border-radius:10px;}
 QListWidget{padding:7px;outline:none;}
-QListWidget::item{padding:12px 9px;border-radius:6px;}
+QListWidget::item{padding:8px 8px;border-radius:6px;}
 QListWidget::item:selected,QPushButton#primary{background:#38d6b3;color:#092922;font-weight:600;}
 QPushButton,QComboBox,QSpinBox,QLineEdit{background:%3;border:1px solid %5;border-radius:6px;padding:7px 12px;}
 QPushButton:hover{border-color:#28ba9b;}
@@ -129,11 +132,217 @@ QPushButton:disabled{color:%4;}
 QLabel#heading{font-weight:700;font-size:24px;}
 QLabel#muted{color:%4;font-size:13px;}
 QLabel#metric{font-size:21px;font-weight:600;}
+QHeaderView::section{background:%3;color:%4;padding:8px;border:none;}
+QTreeWidget::item{padding:6px;}
 QComboBox QAbstractItemView{background:%3;color:%1;}
 )")
                                 .arg(fg, bg, card, muted, line));
     }
-    void persist() {
+    Performance *performance = new Performance(de);
+    Sources *sources = new Sources(de);
+    QSpinBox *guardTime = spin(1000, 60000);
+    QPushButton *showLock = new QPushButton(t("Show mode", "Show-Modus"));
+    QPushButton *suggest = nullptr, *setupMock = nullptr, *restoreButton = nullptr, *rollback = nullptr;
+    QLabel *guide = label(""), *discoveryNote = label(""), *backupStatus = label("");
+    bool locked = false;
+    enum Page {
+        Dash,
+        Perf,
+        Senders,
+        Assistant,
+        Hardware,
+        Network,
+        Mapping,
+        Monitor,
+        Diagnostics,
+        Settings,
+        Backup,
+        Logs,
+        About
+    };
+    void setLocked(bool on) {
+        locked = on;
+        showLock->setChecked(on);
+        showLock->setText(on ? t("Unlock show", "Show entsperren") : t("Show mode", "Show-Modus"));
+        for (int i : {Assistant, Hardware, Network, Mapping, Diagnostics, Settings, Backup}) {
+            pages->widget(i)->setEnabled(!on);
+            nav->item(i)->setFlags(on ? Qt::NoItemFlags : Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        }
+        start->setEnabled(!on && !stopping);
+        suggest->setEnabled(!on && !sources->proposal.isEmpty());
+        if (on)
+            nav->setCurrentRow(Dash);
+        log(on ? t("Show locked", "Show gesperrt") : t("Show unlocked", "Show entsperrt"));
+    }
+    void applyProposal() {
+        if (locked || engine.state() != QProcess::Running || sources->proposal.isEmpty())
+            return;
+        auto list = sources->proposal;
+        for (int i = 0; i < list.size(); ++i) {
+            address[i]->setValue(list[i]);
+            enabled[i]->setChecked(true);
+        }
+        nav->setCurrentRow(Mapping);
+    }
+    void refreshTools(const Obj &s) {
+        sources->refresh(s);
+        auto p = sources->proposal;
+        auto msg = t("Waiting for ArtDmx • choose manually if more than two universes are active.",
+                     "Warte auf ArtDmx • bei mehr als zwei aktiven Universen manuell zuordnen.");
+        if (sources->conflict)
+            msg = t("Multiple sources on one universe. Resolve the conflict first.",
+                    "Mehrere Sender auf einem Universum. Zuerst den Konflikt beheben.");
+        else if (!p.isEmpty()) {
+            msg = QString(t("Suggestion: OUT 1 ← %1", "Vorschlag: OUT 1 ← %1")).arg(p[0]);
+            if (p.size() == 2)
+                msg += QString("    /    OUT 2 ← %1").arg(p[1]);
+            else
+                msg += t("   •   OUT 2 unchanged", "   •   OUT 2 unverändert");
+        }
+        discoveryNote->setText(msg + "    •    " + QString::number(s["evictions"].toInteger()) +
+                               t(" replaced", " ersetzt"));
+        suggest->setEnabled(!locked && !p.isEmpty());
+        QStringList steps;
+        steps << (s["network"].toString().startsWith("UDP ") ? "✓  " : "×  ") + s["network"].toString()
+              << (s["online"].toBool() ? "✓  " : "×  ") + s["backend"].toString();
+        for (int i = 0; i < 2; ++i) {
+            auto b = s["outputs"].toArray().at(i).toObject();
+            auto age = b["age"].toInteger(-1);
+            bool live = age >= 0 && age < s["timeout"].toInt();
+            steps << QString("%1  OUT %2   /   Art-Net %3   /   %4 RX   /   %5 TX")
+                         .arg(!s["enabled"].toArray().at(i).toBool() ? "—"
+                              : live                                 ? "✓"
+                                                                     : "…")
+                         .arg(i + 1)
+                         .arg(s["address"].toArray().at(i).toInt())
+                         .arg(b["accepted"].toInteger())
+                         .arg(b["updates"].toInteger());
+        }
+        guide->setText(steps.join("\n"));
+    }
+    void addTools() {
+        page("Performance")->addWidget(performance);
+        auto src = page(t("Art-Net sources", "Art-Net-Quellen"));
+        src->addWidget(label(t("Last 64 IP / universe pairs • live for 3 seconds • includes unmapped data",
+                               "Letzte 64 IP-/Universum-Paare • 3 Sekunden aktiv • auch ohne Zuordnung")));
+        src->addWidget(sources, 1);
+        src->addWidget(discoveryNote);
+        suggest = button(t("Review suggested patch", "Vorschlag prüfen"), [this] { applyProposal(); });
+        src->addWidget(suggest);
+        auto wiz = page(t("Connection setup", "Verbindungsassistent"));
+        wiz->addWidget(label(t(
+            "1   Start in simulation. Stop any other local bridge or simulator using port 6454.",
+            "1   In der Simulation starten. Andere lokale Bridges oder Simulatoren auf Port 6454 stoppen.")));
+        setupMock = button(
+            t("Start local mock • 127.0.0.1:6454", "Lokale Simulation starten • 127.0.0.1:6454"), [this] {
+                if (engine.state() != QProcess::NotRunning || locked)
+                    return;
+                backend->setCurrentIndex(0);
+                ip->setCurrentText("127.0.0.1");
+                port->setValue(qApp->arguments().contains("--smoke") ? 36458 : 6454);
+                for (int i = 0; i < 2; ++i) {
+                    address[i]->setValue(i);
+                    enabled[i]->setChecked(true);
+                }
+                toggle();
+            });
+        wiz->addWidget(setupMock);
+        wiz->addWidget(
+            label(t("2   In Amadeus choose Art-Net, node 127.0.0.1, UDP 6454, first universe 0. Send a "
+                    "fixture test on each universe. For a LAN sender set the local adapter first.",
+                    "2   In Amadeus Art-Net, Node 127.0.0.1, UDP 6454 und erstes Universum 0 wählen. Auf "
+                    "beiden Universen eine Lampe testen. Für LAN zuerst den lokalen Adapter einstellen.")));
+        auto actions = new QHBoxLayout;
+        wiz->addLayout(actions);
+        actions->addWidget(button(t("Network", "Netzwerk"), [this] { nav->setCurrentRow(Network); }));
+        actions->addWidget(
+            button(t("Detect universes", "Universen erkennen"), [this] { nav->setCurrentRow(Senders); }));
+        guide->setObjectName("metric");
+        wiz->addWidget(guide);
+        wiz->addWidget(label(t("3   Check both RX and TX counters. If addresses differ, review Sources and "
+                               "apply the mapping. For real output stop simulation, isolate fixtures, run "
+                               "SDK diagnostics and select USB under Hardware.",
+                               "3   RX und TX prüfen. Bei abweichenden Adressen unter Quellen die Zuordnung "
+                               "prüfen und anwenden. Für echte Ausgabe Simulation stoppen, Scheinwerfer "
+                               "trennen, SDK prüfen und unter Hardware USB wählen.")));
+        wiz->addWidget(
+            button(t("SDK diagnostics", "SDK-Diagnose"), [this] { nav->setCurrentRow(Diagnostics); }));
+        wiz->addWidget(
+            button(t("Select interface", "Interface auswählen"), [this] { nav->setCurrentRow(Hardware); }));
+        wiz->addStretch();
+    }
+    static void writeJson(const QString &path, const QByteArray &bytes) {
+        bridge::validateConfig(bytes.toStdString());
+        QSaveFile f(path);
+        if (!f.open(QIODevice::WriteOnly) || f.write(bytes) != bytes.size() || !f.commit())
+            throw std::runtime_error(f.errorString().toStdString());
+    }
+    void restore(const QString &path) {
+        if (path.isEmpty() || locked || engine.state() != QProcess::NotRunning ||
+            probe.state() != QProcess::NotRunning)
+            return;
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly) || file.size() > 1024 * 1024)
+            throw std::runtime_error("Cannot read configuration (max 1 MiB)");
+        auto incoming = file.readAll();
+        file.close();
+        bridge::validateConfig(incoming.toStdString());
+        auto previousBytes = QJsonDocument(currentConfig()).toJson();
+        writeJson(root + "/previous.json", previousBytes);
+        writeJson(root + "/config.json", incoming);
+        readConfig();
+        backupStatus->setText(
+            t("Restored. Output remains stopped.", "Wiederhergestellt. Ausgabe bleibt gestoppt."));
+        log(backupStatus->text());
+    }
+    void addBackup() {
+        auto box = page(t("Backup", "Sicherung"));
+        box->addWidget(
+            label(t("Back up network, interface, mapping, watchdog and failsafe scene as JSON. Restore only "
+                    "while stopped. The previous configuration is saved automatically.",
+                    "Netzwerk, Interface, Zuordnung, Watchdog und Ausfallszene als JSON sichern. Nur im "
+                    "Stopp wiederherstellen. Die vorherige Konfiguration wird automatisch gesichert.")));
+        box->addWidget(button(t("Export JSON", "JSON exportieren"), [this] {
+            auto path = QFileDialog::getSaveFileName(
+                this, "Backup", "OpenDMXBridge-" + QDate::currentDate().toString(Qt::ISODate) + ".json",
+                "JSON (*.json)");
+            if (path.isEmpty())
+                return;
+            try {
+                writeJson(path, QJsonDocument(currentConfig()).toJson());
+                backupStatus->setText(path);
+            } catch (std::exception &e) {
+                backupStatus->setText(e.what());
+            }
+        }));
+        auto ask = [this](QString path) {
+            if (path.isEmpty())
+                return;
+            if (QMessageBox::question(this, "Backup",
+                                      t("Restore configuration? Check the selected backend before starting.",
+                                        "Konfiguration wiederherstellen? Vor dem Start das Backend prüfen."),
+                                      QMessageBox::Yes | QMessageBox::No,
+                                      QMessageBox::No) != QMessageBox::Yes)
+                return;
+            try {
+                restore(path);
+            } catch (std::exception &e) {
+                backupStatus->setText(e.what());
+            }
+        };
+        restoreButton = button(t("Import JSON", "JSON importieren"), [this, ask] {
+            ask(QFileDialog::getOpenFileName(this, "Backup", {}, "JSON (*.json)"));
+        });
+        rollback = button(t("Restore previous configuration", "Vorherige Konfiguration wiederherstellen"),
+                          [this, ask] { ask(root + "/previous.json"); });
+        box->addWidget(restoreButton);
+        box->addWidget(rollback);
+        box->addWidget(backupStatus);
+        box->addStretch();
+    }
+    Obj currentConfig() const {
+        Obj config = this->config;
+        config["watchdogMs"] = guardTime->value();
         config["name"] = name->text();
         config["ip"] = ip->currentText();
         config["mock"] = backend->currentIndex() == 0;
@@ -145,10 +354,12 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
         config["loss"] = loss->currentData().toString();
         config["address"] = Arr{address[0]->value(), address[1]->value()};
         config["enabled"] = Arr{enabled[0]->isChecked(), enabled[1]->isChecked()};
-        QSaveFile file(root + "/config.json");
-        auto bytes = QJsonDocument(config).toJson();
-        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
-            throw std::runtime_error("Cannot save config.json");
+        return config;
+    }
+    void persist() {
+        auto candidate = currentConfig();
+        writeJson(root + "/config.json", QJsonDocument(candidate).toJson());
+        config = candidate;
     }
     bool save() {
         try {
@@ -164,6 +375,8 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
             engine.write(QJsonDocument(obj).toJson(QJsonDocument::Compact) + "\n");
     }
     void toggle() {
+        if (locked)
+            return;
         if (engine.state() != QProcess::NotRunning) {
             stopping = true;
             clock.stop();
@@ -203,8 +416,9 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
             return;
         }
         last = s;
+        refreshTools(s);
         QString status = s["network"].toString() + "   /   " + s["backend"].toString();
-        if (s["workerAge"].toInteger() > 2500 && s["online"].toBool())
+        if (s["workerAge"].toInteger() > std::max(1100, s["watchdogMs"].toInt() / 2) && s["online"].toBool())
             status += t("   •   Worker stalled", "   •   Ausgabe blockiert");
         if (s["testing"].toInt())
             status += QString("   •   TEST %1").arg(s["testing"].toInt());
@@ -230,9 +444,9 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
             auto age = b["age"].toInteger(-1);
             activity[i]->setText(QString("OUT %1    /    %2     •     %3 RX     •     %4 TX     •     %5")
                                      .arg(i + 1)
-                                     .arg(age < 0                           ? "—"
-                                          : age < config["timeout"].toInt() ? t("Live", "Aktiv")
-                                                                            : t("Timeout", "Ausfall"))
+                                     .arg(age < 0                      ? "—"
+                                          : age < s["timeout"].toInt() ? t("Live", "Aktiv")
+                                                                       : t("Timeout", "Ausfall"))
                                      .arg(b["accepted"].toInteger())
                                      .arg(b["updates"].toInteger())
                                      .arg(age < 0 ? "—" : QString::number(age) + " ms"));
@@ -243,6 +457,7 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
         monitor->update();
         if (period.elapsed() >= 1000) {
             auto ms = period.restart();
+            performance->sample(s, ms);
             auto p = s["packets"].toInteger();
             metrics[0]->setText(QString::number((p - packets) * 1000. / ms, 'f', 1));
             metrics[1]->setText(QString::number((u - updates) * 1000. / ms, 'f', 1));
@@ -254,6 +469,17 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
         blackout->setChecked(s["blackout"].toBool());
     }
     void idle() {
+        if (locked)
+            setLocked(false);
+        showLock->setEnabled(false);
+        setupMock->setEnabled(true);
+        restoreButton->setEnabled(true);
+        rollback->setEnabled(true);
+        sources->refresh({});
+        suggest->setEnabled(false);
+        guide->setText(t("Waiting for Start", "Warte auf Start"));
+        discoveryNote->setText(
+            t("Start the bridge to discover senders.", "Bridge starten, um Sender zu erkennen."));
         checks->clear();
         clock.stop();
         stopping = false;
@@ -276,10 +502,26 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
     }
     void readConfig() {
         QFile f(root + "/config.json");
-        if (f.open(QIODevice::ReadOnly))
-            config = QJsonDocument::fromJson(f.readAll()).object();
+        if (f.open(QIODevice::ReadOnly)) {
+            auto data = f.readAll();
+            try {
+                bridge::validateConfig(data.toStdString());
+                config = QJsonDocument::fromJson(data).object();
+            } catch (std::exception &error) {
+                auto copy = root + "/invalid-" +
+                            QDateTime::currentDateTimeUtc().toString("yyyyMMdd-hhmmsszzz") + ".json";
+                if (!QFile::copy(f.fileName(), copy))
+                    throw;
+                config = {};
+                log(QString::fromUtf8(error.what()) + " • " + copy);
+                QMessageBox::warning(
+                    this, "Config",
+                    t("Invalid configuration saved to ", "Ungültige Konfiguration gesichert unter ") + copy);
+            }
+        }
         name->setText(config["name"].toString("OpenDMXBridge"));
         ip->setCurrentText(config["ip"].toString("127.0.0.1"));
+        guardTime->setValue(config["watchdogMs"].toInt(5000));
         device->setValue(config["device"].toInt());
         backend->setCurrentIndex(config["mock"].toBool(true) ? 0 : 1);
         port->setValue(config["port"].toInt(6454));
@@ -304,6 +546,11 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
         probe.start(program, {"--config", "config.json", open ? "--diagnose" : "--list-devices"});
     }
     void closeEvent(QCloseEvent *e) override {
+        if (locked) {
+            e->ignore();
+            state->setText(t("Unlock show first", "Zuerst Show entsperren"));
+            return;
+        }
         if (!save()) {
             e->ignore();
             return;
@@ -328,6 +575,9 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
         QMainWindow::changeEvent(e);
     }
 
+#ifdef DESKTOP_ACCEPTANCE
+#include "../tests/desktop.inc"
+#endif
   public:
     Window() {
         setWindowTitle("OpenDMXBridge");
@@ -355,9 +605,9 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
         auto logo = label("OpenDMX\nBridge");
         logo->setObjectName("heading");
         side->addWidget(logo);
-        nav->setFixedWidth(190);
+        nav->setFixedWidth(204);
         side->addWidget(nav);
-        side->addWidget(label("v0.1   /   Art-Net™"));
+        side->addWidget(label("v0.2   /   Art-Net™"));
         auto main = new QVBoxLayout;
         row->addLayout(main, 1);
         auto top = new QHBoxLayout;
@@ -365,6 +615,22 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
         title->setObjectName("heading");
         top->addWidget(title, 1);
         start->setObjectName("primary");
+        top->addWidget(showLock);
+        showLock->setCheckable(true);
+        connect(showLock, &QPushButton::clicked, this, [this](bool on) {
+            if (on && last["testing"].toInt()) {
+                showLock->setChecked(false);
+                state->setText(t("End manual test first", "Manuellen Test zuerst beenden"));
+                return;
+            }
+            if (!on && QMessageBox::question(
+                           this, "Show", t("Unlock output controls?", "Ausgabesteuerung entsperren?"),
+                           QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+                showLock->setChecked(true);
+                return;
+            }
+            setLocked(on);
+        });
         top->addWidget(start);
         blackout->setCheckable(true);
         top->addWidget(blackout);
@@ -396,6 +662,7 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
             grids[i] = new Grid;
             dash->addWidget(grids[i], 1);
         }
+        addTools();
         auto hw = page("Hardware");
         backend->addItems({"Mock  /  Simulation", "Chromateq USB  /  LIVE"});
         auto hardware = new QFormLayout;
@@ -408,7 +675,7 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
                     "Beim Öffnen können frühere Geräte ebenfalls geöffnet werden. Nur das gewünschte "
                     "Interface anschließen. Keine Seriennummer oder Modellabfrage im SDK.")));
         hw->addWidget(button(t("List USB devices", "USB-Geräte auflisten"), [this] {
-            nav->setCurrentRow(5);
+            nav->setCurrentRow(Diagnostics);
             diagnose(false);
         }));
         hw->addStretch();
@@ -534,6 +801,11 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
         loss->addItem(t("Fade to black", "Ausblenden"), "fade");
         loss->addItem(t("Scene from JSON", "Szene aus JSON"), "scene");
         form->addRow("FPS", fps);
+        guardTime->setSingleStep(500);
+        form->addRow("USB Watchdog (ms)", guardTime);
+        settings->addWidget(
+            label(t("A timeout stops the engine. Check the rig before restarting.",
+                    "Bei Zeitüberschreitung stoppt die Engine. Vor dem Neustart Anlage prüfen.")));
         form->addRow(t("Signal loss", "Signalausfall"), loss);
         form->addRow("Timeout (ms)", timeout);
         form->addRow("Fade (ms)", fade);
@@ -566,12 +838,13 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
             button(t("Save • restart bridge to apply", "Speichern • Bridge zum Anwenden neu starten"),
                    [this] { save(); }));
         settings->addStretch();
+        addBackup();
         logs->setReadOnly(true);
         logs->setMaximumBlockCount(400);
         page("Logs")->addWidget(logs);
         auto about = page(t("About", "Info"));
         about->addWidget(label(
-            "OpenDMXBridge   0.1.0   /   MIT\nArt-Net™ Designed by and Copyright Artistic Licence\nQt " +
+            "OpenDMXBridge   0.2.0   /   MIT\nArt-Net™ Designed by and Copyright Artistic Licence\nQt " +
             QString(qVersion()) + "   /   LGPLv3\n" +
             t("Update counters are software calls, not physical DMX measurements.",
               "Update-Zähler erfassen Softwareaufrufe. Physische DMX-Frequenz unbekannt.")));
@@ -587,12 +860,23 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
             start->setText(t("Stop", "Stopp"));
             blackout->setEnabled(true);
             backend->setEnabled(false);
+            performance->reset();
+            showLock->setEnabled(true);
+            setupMock->setEnabled(false);
+            restoreButton->setEnabled(false);
+            rollback->setEnabled(false);
             period.start();
             clock.start(100);
         });
         connect(&engine, &QProcess::finished, this, [this](int code) {
             idle();
             log("Exit " + QString::number(code));
+            if (code == 6) {
+                state->setText(t("USB watchdog stopped the engine. Check the interface before restarting.",
+                                 "USB-Watchdog hat die Engine gestoppt. Vor Neustart Interface prüfen."));
+                log(state->text());
+                start->setText(t("Restart", "Neustart"));
+            }
         });
         connect(&engine, &QProcess::errorOccurred, this, [this] {
             state->setText(engine.errorString());
@@ -620,6 +904,10 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
                 [this] { diagnostics->appendPlainText(QString::fromUtf8(probe.readAllStandardOutput())); });
         connect(&probe, &QProcess::errorOccurred, this,
                 [this] { diagnostics->appendPlainText(probe.errorString()); });
+        connect(&probe, &QProcess::finished, this, [this](int code) {
+            if (code == 6)
+                diagnostics->appendPlainText("USB watchdog timeout");
+        });
         readConfig();
         theme(dark->isChecked());
         idle();
@@ -634,6 +922,12 @@ QComboBox QAbstractItemView{background:%3;color:%1;}
             tray.show();
         }
         if (qApp->arguments().contains("--smoke")) {
+#ifdef DESKTOP_ACCEPTANCE
+            if (qApp->arguments().contains("--verify-tools")) {
+                QTimer::singleShot(0, this, [this] { verifyTools(); });
+                return;
+            }
+#endif
             backend->setCurrentIndex(0);
             ip->setCurrentText("127.0.0.1");
             port->setValue(36458);
@@ -660,7 +954,12 @@ int main(int argc, char **argv) {
     app.setOrganizationName("OpenDMXBridge");
     app.setApplicationName(app.arguments().contains("--smoke") ? "BridgeSmoke" : "BridgeDesktop");
     app.setStyle("Fusion");
-    Window w;
-    w.show();
-    return app.exec();
+    try {
+        Window w;
+        w.show();
+        return app.exec();
+    } catch (const std::exception &e) {
+        QMessageBox::critical(nullptr, "OpenDMXBridge", e.what());
+        return 2;
+    }
 }

@@ -1,4 +1,6 @@
 #include "core.hpp"
+#include "watchdog.hpp"
+#include <cmath>
 #include <cstring>
 namespace bridge {
 Packet parse(Bytes p) {
@@ -70,6 +72,26 @@ void UniverseManager::route(Packet p, unsigned ip, Time now) {
     }
     if (p.type != Packet::dmx)
         return;
+    // Observe before mapping so unpatched universes and competing controllers are visible.
+    auto *entry = &state.sources.front();
+    for (auto &source : state.sources) {
+        if (source.count && source.ip == ip && source.address == p.address) {
+            entry = &source;
+            break;
+        }
+        if (!source.count) {
+            entry = &source;
+            break;
+        }
+        if (source.last < entry->last)
+            entry = &source;
+    }
+    if (entry->ip != ip || entry->address != p.address) {
+        if (entry->count)
+            ++state.evictions;
+        *entry = {};
+    }
+    *entry = {now, ip, p.address, p.sequence, int(p.data.size()), entry->count + 1};
     auto &c = state.config;
     for (int i = 0; i < 2; ++i) {
         if (!c.enabled[i] || c.address[i] != p.address)
@@ -78,10 +100,21 @@ void UniverseManager::route(Packet p, unsigned ip, Time now) {
         if (b.received && now - b.last < std::chrono::milliseconds(c.timeout)) {
             int diff = (p.sequence - b.sequence + 255) % 255;
             if (ip != b.source || (p.sequence && b.sequence && (!diff || diff > 127))) {
+                if (ip != b.source)
+                    ++b.conflicts;
                 ++b.dropped;
                 continue;
             }
-        }
+            if (p.sequence && b.sequence)
+                b.missing += diff - 1;
+            double delta = std::chrono::duration<double, std::milli>(now - b.last).count();
+            if (b.interval >= 0) {
+                double variation = std::abs(delta - b.interval);
+                b.jitter = b.jitter < 0 ? variation : b.jitter + (variation - b.jitter) / 16.;
+            }
+            b.interval = delta;
+        } else
+            b.jitter = b.interval = -1;
         b.source = ip;
         b.sequence = p.sequence;
         b.last = now;
@@ -168,7 +201,7 @@ void UniverseManager::connection(bool ok, std::string status) {
         b.sequence = 0;
         b.live = {};
         b.pending = {};
-        b.latency = -1;
+        b.interval = b.jitter = b.latency = -1;
     }
 }
 void UniverseManager::network(std::string message) {
@@ -251,17 +284,24 @@ void Application::stop() {
     manager.stopped();
 }
 void Application::output(std::stop_token stop) {
+    UsbWatchdog watchdog;
     auto cfg = manager.snapshot().config;
     auto interval = std::chrono::microseconds(1000000 / cfg.fps);
     while (!stop.stop_requested()) {
         try {
-            manager.connection(true, backend->open(cfg.device));
+            {
+                UsbWatchdog::Call guard(watchdog, std::max(15000, cfg.watchdogMs));
+                manager.connection(true, backend->open(cfg.device));
+            }
             Time next = Clock::now();
             while (!stop.stop_requested()) {
                 Pair frames;
                 auto at = Clock::now();
                 int mask = manager.render(frames, at);
-                backend->send(frames, mask);
+                {
+                    UsbWatchdog::Call guard(watchdog, cfg.watchdogMs);
+                    backend->send(frames, mask);
+                }
                 manager.sent(mask, at);
                 next += interval;
                 if (next < Clock::now())
@@ -271,7 +311,10 @@ void Application::output(std::stop_token stop) {
         } catch (const std::exception &e) {
             manager.connection(false, e.what());
         }
-        backend->close();
+        {
+            UsbWatchdog::Call guard(watchdog, cfg.watchdogMs);
+            backend->close();
+        }
         for (int i = 0; i < 20 && !stop.stop_requested(); ++i)
             std::this_thread::sleep_for(50ms);
     }

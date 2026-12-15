@@ -1,5 +1,13 @@
 # Technical delivery report • 15 December 2026
 
+## Version 0.2.0
+
+Windows x64 Release passed all nine CTest cases. The desktop test starts an isolated Qt smoke profile, checks backup validation and rollback, launches a mock receiver through the assistant on test port 36458, observes unmapped addresses 21 and 22, applies a reviewed patch, checks output counters, captures live charts and verifies that show lock blocks edits while blackout still zeros both outputs. A second sender is represented in the source conflict test. A deliberately stalled backend exceeded a one-second deadline and exited with code 6. Physical USB hangs have not been tested.
+
+The separate simulator previously received 40 frames on each output from the installed Amadeus 1.11.0 engine. Its eight displayed dimmer values were checked. The original measurements below describe the earlier build.
+
+## Version 0.1.0
+
 **Windows x64 engineering preview.** The bridge is operational through the simulation backend. Qualification of the Eurolite LED PC-Control 1024 (51860160) remains open. The interface was intentionally unplugged.
 
 ## Built locally

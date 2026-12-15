@@ -1,9 +1,16 @@
 name: Bridge
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: bridge-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   portable:
+    timeout-minutes: 30
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -18,12 +25,28 @@ jobs:
       - run: ctest --preset desktop
       - run: python tests/loopback.py build-desktop/OpenDMXBridge.exe
       - run: cpack -G ZIP --config build-desktop/CPackConfig.cmake
+      - name: Audit portable package and collect corresponding Qt source
+        shell: pwsh
+        run: |
+          $zip = Get-Item OpenDMXBridge-*.zip
+          python tests/package.py $zip.FullName
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $source = 'qtbase-everywhere-src-6.8.3.tar.xz'
+          Invoke-WebRequest "https://download.qt.io/archive/qt/6.8/6.8.3/submodules/$source" -OutFile $source
+          if ((Get-FileHash $source).Hash -ne '56001b905601bb9023d399f3ba780d7fa940f3e4861e496a7c490331f49e0b80') { throw 'Qt source hash mismatch' }
+          Get-FileHash $zip.FullName,$source | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: OpenDMXBridge-*.zip
+          if-no-files-found: error
+          path: |
+            OpenDMXBridge-*.zip
+            qtbase-*.tar.xz
+            SHA256SUMS.txt
   core:
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-2022]
     runs-on: ${{ matrix.os }}
@@ -32,3 +55,21 @@ jobs:
       - run: cmake -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --config Release --parallel 3
       - run: ctest --test-dir build -C Release --output-on-failure
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [core, portable]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - name: Draft a version-matched release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test -f "OpenDMXBridge-${GITHUB_REF_NAME#v}-win64.zip"
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes OpenDMXBridge-*.zip qtbase-*.tar.xz SHA256SUMS.txt
