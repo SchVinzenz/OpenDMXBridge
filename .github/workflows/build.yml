@@ -35,7 +35,7 @@ jobs:
           Invoke-WebRequest "https://download.qt.io/archive/qt/6.8/6.8.3/submodules/$source" -OutFile $source
           if ((Get-FileHash $source).Hash -ne '56001b905601bb9023d399f3ba780d7fa940f3e4861e496a7c490331f49e0b80') { throw 'Qt source hash mismatch' }
           Get-FileHash $zip.FullName,$source | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x64
           if-no-files-found: error
